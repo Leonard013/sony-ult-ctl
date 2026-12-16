@@ -2,6 +2,8 @@ import Cocoa
 import IOBluetooth
 import SwiftUI
 import CoreAudio
+import AVFoundation
+import SoundAnalysis
 
 // ── Configuration ──────────────────────────────────────────────────
 
@@ -241,6 +243,10 @@ struct Biquad {
             b2: A * ((A + 1) - (A - 1) * c - sA), a0: (A + 1) + (A - 1) * c + sA,
             a1: -2 * ((A - 1) + (A + 1) * c), a2: (A + 1) + (A - 1) * c - sA)
     }
+    mutating func lowPass(_ f: Float, _ fs: Float) {                  // RBJ, Q = 0.707
+        let w = 2 * Float.pi * f / fs, c = cosf(w), al = sinf(w) / (2 * 0.7071)
+        set(b0: (1 - c) / 2, b1: 1 - c, b2: (1 - c) / 2, a0: 1 + al, a1: -2 * c, a2: 1 - al)
+    }
     mutating func highPass(_ f: Float, _ fs: Float) {                 // RBJ, Q = 0.707
         guard f > 0 else { set(b0: 1, b1: 0, b2: 0, a0: 1, a1: 0, a2: 0); return }
         let w = 2 * Float.pi * f / fs, c = cosf(w), al = sinf(w) / (2 * 0.7071)
@@ -393,6 +399,10 @@ func deviceString(_ dev: AudioObjectID, _ sel: AudioObjectPropertySelector) -> S
 
 let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/SonyULTMenu.log")
 func log(_ s: String) {
+    // Text only (no audio is ever stored). Capped: start over past 1 MB.
+    if let sz = try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? Int, sz > 1_000_000 {
+        try? FileManager.default.removeItem(at: logURL)
+    }
     let line = "\(Date()) \(s)\n"
     if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
     else { try? line.write(to: logURL, atomically: true, encoding: .utf8) }
@@ -525,8 +535,234 @@ func selftest() -> Int32 {
         else if p.wet > 0 { precondition(tail > 1e-4, "\(p.name): no reverb tail") }
         print(String(format: "%-12@ impulsePeak=%.3f tail(>80ms)=%.5f sinePeak=%.3f", p.name as NSString, peak, tail, sPeak))
     }
+    // Voice gate: a vowel-like sound passes; noise and a click train don't.
+    var seed: UInt32 = 1
+    func rnd() -> Float { seed = seed &* 1664525 &+ 1013904223; return Float(seed >> 8) / Float(1 << 24) * 2 - 1 }
+    let m = 4800                                           // 100 ms at 48 kHz
+    func gate(_ f: (Int) -> Float) -> (Float, Float) {
+        let g = VoiceGate(fs: fs); var x = [Float](repeating: 0, count: m)
+        for _ in 0..<3 { for i in 0..<m { x[i] = f(i) }; _ = g.analyze(x, m) }   // settle filters
+        return g.analyze(x, m)
+    }
+    let vowel = gate { i in   // 150 Hz pitch with formant-ish harmonics
+        let t = Float(i) / fs; return (1...20).reduce(Float(0)) { $0 + 0.05 * sinf(2 * .pi * 150 * Float($1) * t) / Float($1) * (($1 >= 3 && $1 <= 6) ? 3 : 1) }
+    }
+    let noise = gate { _ in 0.1 * rnd() }
+    let clicks = gate { i in i % 2400 < 3 ? 0.8 : 0 }        // 20 clicks/s, like fast typing
+    print(String(format: "voice gate  vowel v=%.2f  noise v=%.2f  clicks v=%.2f  (pass > %.2f)", vowel.1, noise.1, clicks.1, kTalkVoicing))
+    precondition(vowel.1 > kTalkVoicing, "vowel should pass the voice gate")
+    precondition(noise.1 <= kTalkVoicing, "noise should fail the voice gate")
+    precondition(clicks.1 <= kTalkVoicing, "clicks should fail the voice gate")
     print("selftest OK")
     return 0
+}
+
+// ── Conversation awareness (Mac-side) ─────────────────────────────
+// The ULT WEAR has no Speak-to-Chat (SMART_TALKING_MODE 0xF2/0xFC isn't in its
+// capability list), and its accelerometer isn't exposed to macOS. So we listen
+// on the Mac's BUILT-IN mic — never the headset mic, which would drop A2DP to
+// HFP — and run Apple's sound classifier. It reacts to any speech near the Mac.
+
+let kTalkThreshold = 0.55    // classifier speech confidence that confirms a voice
+let kTalkRelease: TimeInterval = 8   // quiet seconds before starting to return (pauses in a chat are longer than 3 s)
+let kTalkReturn: TimeInterval = 3    // volume fades back over this; speech during it cancels the return
+let kTalkDuck: Float = 0.35  // output volume multiplier while talking
+// Fast path: react to a loud onset at once, then let the classifier confirm.
+// An onset must look like a voice, not just be loud: energy in the speech
+// band (300–3400 Hz) AND a periodic pitch (80–400 Hz) like spoken vowels.
+// Clicks, thumps and fans fail the pitch test; hum and hiss fall outside the band.
+let kTalkLoudMin: Float = 0.008    // speech-band RMS that can count as an onset
+let kTalkLoudRatio: Float = 3      // …and this many times the speech-band noise floor
+let kTalkVoicing: Float = 0.45     // normalised autocorrelation peak at a pitch lag
+
+/// Speech-band level + voicing (pitch periodicity) of one ~100 ms chunk.
+/// Runs on the analysis queue; scratch buffer reused, filters keep state.
+final class VoiceGate {
+    let fs: Float
+    private var hp = Biquad(), lp = Biquad()
+    private var buf = [Float]()
+    init(fs: Float) { self.fs = fs; hp.highPass(300, fs); lp.lowPass(3400, fs) }
+
+    func analyze(_ x: UnsafePointer<Float>, _ n: Int) -> (level: Float, voicing: Float) {
+        if buf.count < n { buf = [Float](repeating: 0, count: n) }
+        var e: Float = 0
+        for i in 0..<n { let y = lp.run(hp.run(x[i])); buf[i] = y; e += y * y }
+        let level = sqrtf(e / Float(max(n, 1)))
+        // Normalised autocorrelation over the last ≤1536 samples, pitch lags 80–400 Hz.
+        let m = min(n, 1536), off = n - m
+        let lo = Int(fs / 400), hi = min(Int(fs / 80), m / 2)
+        guard hi > lo, level > 0 else { return (level, 0) }
+        var best: Float = 0
+        buf.withUnsafeBufferPointer { b in
+            let s = b.baseAddress! + off
+            for lag in lo...hi {
+                var xy: Float = 0, xx: Float = 0, yy: Float = 0
+                for i in 0..<(m - lag) { let a = s[i], c = s[i + lag]; xy += a * c; xx += a * a; yy += c * c }
+                let d = sqrtf(xx) * sqrtf(yy)            // not sqrt(xx*yy): that underflows to 0 on near-silence
+                if d > 1e-9 { best = max(best, min(1, xy / d)) }
+            }
+        }
+        return (level, best)
+    }
+}
+let kTalkConfirm: TimeInterval = 1.2   // classifier must call it speech within this, or we undo
+
+func defaultOutput() -> AudioObjectID {
+    getProp(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0)).1
+}
+
+private func volumeAddr(_ el: UInt32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                               mScope: kAudioDevicePropertyScopeOutput, mElement: el)
+}
+func outputVolume(_ dev: AudioObjectID) -> Float? {
+    for el in [kAudioObjectPropertyElementMain, 1] {
+        var a = volumeAddr(el); var v: Float32 = 0; var n = UInt32(4)
+        if AudioObjectHasProperty(dev, &a), AudioObjectGetPropertyData(dev, &a, 0, nil, &n, &v) == 0 { return v }
+    }
+    return nil
+}
+func setOutputVolume(_ dev: AudioObjectID, _ v: Float) {
+    for el in [kAudioObjectPropertyElementMain, 1, 2] {
+        var a = volumeAddr(el); var x = Float32(max(0, min(1, v)))
+        if AudioObjectHasProperty(dev, &a) { AudioObjectSetPropertyData(dev, &a, 0, nil, 4, &x) }
+    }
+}
+
+final class TalkDetector: NSObject, SNResultsObserving {
+    private var dev = AudioObjectID(kAudioObjectUnknown)
+    private var proc: AudioDeviceIOProcID?
+    private let cap = 48000 * 4
+    private let ring: UnsafeMutablePointer<Float>
+    // ponytail: unsynchronised single-producer/single-consumer indices; a torn
+    // read only drops a few samples from one analysis window.
+    private var w = 0, r = 0
+    private var analyzer: SNAudioStreamAnalyzer?
+    private var format: AVAudioFormat?
+    private var pos: AVAudioFramePosition = 0
+    private var timer: DispatchSourceTimer?
+    private let q = DispatchQueue(label: "talk")
+    var onSpeech: ((Double) -> Void)?          // main queue, speech confidence per window
+    var onLoud: (() -> Void)?                  // main queue, sudden level rise (unconfirmed)
+    private var noiseFloor: Float = 0.005
+    private var gate: VoiceGate?
+    var rms: Float = 0
+    private(set) var micName = ""
+    var running: Bool { proc != nil }
+
+    override init() {
+        ring = .allocate(capacity: cap); ring.initialize(repeating: 0, count: cap)
+        super.init()
+    }
+
+    /// A wired mic: USB first (works in clamshell, where the built-in mic is
+    /// cut off by the closed lid), then built-in. Never Bluetooth: opening the
+    /// headset mic would drop the headphones to call-quality HFP.
+    static func builtInMic() -> AudioObjectID? {
+        let ids = inputDevices()
+        let t = { (d: AudioObjectID) in getProp(d, kAudioDevicePropertyTransportType, UInt32(0)).1 }
+        return ids.first { t($0) == kAudioDeviceTransportTypeUSB } ?? ids.first { t($0) == kAudioDeviceTransportTypeBuiltIn }
+    }
+
+    static func inputDevices() -> [AudioObjectID] {
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0; AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &size)
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / 4)
+        AudioObjectGetPropertyData(sys, &a, 0, nil, &size, &ids)
+        return ids.filter { d in
+            var sa = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+            var n: UInt32 = 0; AudioObjectGetPropertyDataSize(d, &sa, 0, nil, &n)
+            return n > 0
+        }
+    }
+
+    func start() -> String? {
+        stop()
+        guard let mic = TalkDetector.builtInMic() else { return "No wired mic (lid closed? plug in one)" }
+        dev = mic; micName = deviceString(mic, kAudioObjectPropertyName) ?? "?"
+        let (_, sr) = getProp(mic, kAudioDevicePropertyNominalSampleRate, Float64(48000))
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1) else { return "bad mic format" }
+        format = fmt
+        let a = SNAudioStreamAnalyzer(format: fmt)
+        do {
+            let req = try SNClassifySoundRequest(classifierIdentifier: .version1)
+            // Default ~1 s windows made it react a second late. Use the shortest
+            // window the classifier allows (≥ 0.5 s) with heavy overlap, so a
+            // verdict lands every ~0.1 s.
+            let want = CMTime(seconds: 0.5, preferredTimescale: 48000)
+            switch req.windowDurationConstraint {
+            case .durationRange(let r): req.windowDuration = CMTimeMaximum(r.start, want)
+            case .enumeratedDurations(let ds):
+                if let d = ds.filter({ $0.seconds >= 0.5 }).min(by: { $0.seconds < $1.seconds }) { req.windowDuration = d }
+            @unknown default: break
+            }
+            req.overlapFactor = 0.8
+            try a.add(req, withObserver: self)
+        } catch { return "classifier: \(error.localizedDescription)" }
+        analyzer = a; pos = 0; w = 0; r = 0; gate = nil; noiseFloor = 0.005
+        var st = AudioDeviceCreateIOProcIDWithBlock(&proc, mic, nil) { [unowned self] _, inData, _, _, _ in
+            let ins = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+            guard let b = ins.first, let d = b.mData?.assumingMemoryBound(to: Float.self) else { return }
+            let ch = max(Int(b.mNumberChannels), 1), n = Int(b.mDataByteSize) / (4 * ch)
+            var s: Float = 0
+            for f in 0..<n { let x = d[f * ch]; self.ring[self.w] = x; self.w = (self.w + 1) % self.cap; s += x * x }
+            if n > 0 { self.rms = sqrtf(s / Float(n)) }
+        }
+        guard st == 0, let p = proc else { stop(); return "mic IOProc failed (\(st))" }
+        st = AudioDeviceStart(mic, p)
+        guard st == 0 else { stop(); return "mic start failed (\(st))" }
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        t.setEventHandler { [weak self] in self?.drain() }
+        t.resume(); timer = t
+        return nil
+    }
+
+    /// Off the audio thread: copy new samples out of the ring into the analyzer.
+    private func drain() {
+        guard let a = analyzer, let fmt = format else { return }
+        let wNow = w, n = (wNow - r + cap) % cap
+        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n)),
+              let out = buf.floatChannelData?[0] else { return }
+        for i in 0..<n { out[i] = ring[(r + i) % cap] }
+        buf.frameLength = AVAudioFrameCount(n)
+        if gate == nil { gate = VoiceGate(fs: Float(fmt.sampleRate)) }
+        let (level, voicing) = gate!.analyze(out, n)
+        if level > max(kTalkLoudMin, noiseFloor * kTalkLoudRatio) && voicing > kTalkVoicing {
+            DispatchQueue.main.async { self.onLoud?() }
+        } else if voicing <= kTalkVoicing {
+            noiseFloor = noiseFloor * 0.95 + level * 0.05   // adapt to the room's non-voice sound
+        }
+        r = wNow
+        a.analyze(buf, atAudioFramePosition: pos); pos += AVAudioFramePosition(n)
+    }
+
+    func request(_ request: SNRequest, didProduce result: SNResult) {
+        guard let c = result as? SNClassificationResult,
+              let s = c.classification(forIdentifier: "speech") else { return }
+        let conf = s.confidence
+        DispatchQueue.main.async { self.onSpeech?(conf) }
+    }
+
+    func stop() {
+        timer?.cancel(); timer = nil
+        if dev != kAudioObjectUnknown, let p = proc { AudioDeviceStop(dev, p); AudioDeviceDestroyIOProcID(dev, p) }
+        proc = nil; dev = AudioObjectID(kAudioObjectUnknown)
+        q.sync { analyzer = nil }
+    }
+}
+
+/// `--talktest file`: highest "speech" confidence the classifier gives a file.
+final class SpeechMax: NSObject, SNResultsObserving {
+    var maxConf = 0.0
+    func request(_ request: SNRequest, didProduce result: SNResult) {
+        if let c = result as? SNClassificationResult, let s = c.classification(forIdentifier: "speech") {
+            maxConf = max(maxConf, s.confidence)
+        }
+    }
 }
 
 // ── SwiftUI ambient controls (nested under "Ambient Sound") ───────
@@ -582,6 +818,11 @@ final class UIModel: ObservableObject {
     var onULT: ((Int) -> Void)?
     var onListen: (() -> Void)?
     var onQuit: (() -> Void)?
+    // Conversation awareness (opt-in; uses the Mac's built-in mic)
+    @Published var talkOn = false
+    @Published var talkActive = false
+    @Published var talkNote = ""
+    var onTalk: ((Bool) -> Void)?
     /// Index into `presets`.
     var preset: Int { listen == 0 ? 0 : listen == 2 ? 4 : distance }
 }
@@ -699,6 +940,25 @@ struct Panel: View {
                         .opacity(m.anc == 1 ? 1 : 0.45)
                     ModeRow(icon: "circle.slash", title: "Off", subtitle: "No noise control",
                             on: m.anc == 2) { m.onANC?(2) }
+                    Divider().padding(.horizontal, 8).padding(.vertical, 2)
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.wave.2.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(m.talkActive ? Color.white : Color.primary)
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(m.talkActive ? Color.accentColor : Color.primary.opacity(0.1)))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Conversation Awareness").font(.system(size: 13))
+                            Text(!m.talkNote.isEmpty ? m.talkNote
+                                 : m.talkActive ? "You're talking: volume lowered"
+                                 : "Lowers volume when you speak (Mac mic)")
+                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        Toggle("", isOn: Binding(get: { m.talkOn }, set: { m.talkOn = $0; m.onTalk?($0) }))
+                            .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 6)
                 }
                 Card(title: "ULT Bass") {
                     Chips(items: [("Off", "speaker.fill"), ("ULT 1", "speaker.wave.2.fill"), ("ULT 2", "speaker.wave.3.fill")],
@@ -766,6 +1026,7 @@ internal class App: NSObject, NSApplicationDelegate {
         // audio permission is granted would leave the Mac silently muted.
         if #available(macOS 14.2, *) { ui.listenAvailable = true }
         ui.onListen = { [weak self] in self?.applyListen() }
+        ui.onTalk = { [weak self] on in self?.setTalk(on) }
         for s in [SIGINT, SIGTERM, SIGHUP] { signal(s) { _ in appDelegate.stopAudio(); exit(0) } }
         buildMenu()
         let a = CommandLine.arguments
@@ -947,12 +1208,165 @@ internal class App: NSObject, NSApplicationDelegate {
 
     func stopAudio() {
         if #available(macOS 14.2, *), let e = engineBox as? Engine { e.stop() }
+        talk.stop()
+    }
+
+    // ── Conversation awareness ──
+    private let talk = TalkDetector()
+    private var talkSaved: (anc: Int, lvl: Int, voice: Bool, vol: Float?, dev: AudioObjectID)?
+    private var lastSpeech: TimeInterval = 0
+    private var talkWatching = false
+    private var releaseTimer: Timer?
+
+    func setTalk(_ on: Bool) {
+        ui.talkNote = ""
+        if on, !talkWatching {
+            talkWatching = true
+            talk.onSpeech = { [weak self] c in self?.speech(c) }
+            talk.onLoud = { [weak self] in self?.loud() }
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                  mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main) { [weak self] _, _ in self?.talkGate() }
+        }
+        log("talk: \(on ? "on" : "off")")
+        talkGate()
+    }
+
+    /// Listen only while the headphones are the output: on speakers the mic
+    /// would hear the music and trigger on vocals.
+    private func talkGate() {
+        let onHeadphones = (deviceString(defaultOutput(), kAudioObjectPropertyName) ?? "").contains("ULT")
+        guard ui.talkOn, onHeadphones else {
+            talk.stop(); endTalk()
+            if ui.talkOn { ui.talkNote = "Paused: output isn't the headphones" }
+            return
+        }
+        ui.talkNote = ""
+        guard !talk.running else { return }
+        if let err = talk.start() {
+            log("talk ERROR \(err)"); ui.talkOn = false; ui.talkNote = err
+        } else {
+            log("talk: listening on \(talk.micName)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in   // zeros = no mic permission
+                guard let self, self.talk.running else { return }
+                log(String(format: "talk: mic level %.4f (%@)", self.talk.rms, self.talk.micName))
+                self.ui.talkNote = self.talk.rms == 0
+                    ? "\(self.talk.micName) is silent (lid closed or no mic access)"
+                    : "Listening via \(self.talk.micName)"
+            }
+        }
+    }
+
+    private var confirmed = false, confirmBy: TimeInterval = 0
+
+    private func speech(_ c: Double) {
+        guard c >= kTalkThreshold, ui.talkOn else { return }
+        lastSpeech = ProcessInfo.processInfo.systemUptime
+        if !confirmed { log(String(format: "talk: confirmed speech %.2f", c)) }   // once per episode, not per window
+        confirmed = true
+        if talkSaved == nil { beginTalk() }
+    }
+
+    /// Sudden level rise: act now, undo if the classifier doesn't confirm speech.
+    private func loud() {
+        guard ui.talkOn else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if talkSaved != nil { if confirmed { lastSpeech = now }; return }   // already active: keeps it alive / cancels a fade
+        lastSpeech = now; confirmed = false; confirmBy = now + kTalkConfirm
+        log("talk: onset")
+        beginTalk()
+    }
+
+    /// Like AirPods: let voices in (Ambient, voice on, full level) and lower the volume.
+    private func beginTalk() {
+        guard linked, let c = ctl, !busy else { return }
+        let dev = defaultOutput(), vol = outputVolume(dev)
+        talkSaved = (ui.anc, lastLvl, ambModel.voice, vol, dev)
+        busy = true; c.setAmbient(level: 20, voice: true); busy = false
+        ui.anc = 1
+        ambModel.suppress = true; ambModel.level = 20; ambModel.voice = true; ambModel.suppress = false
+        if let v = vol { setVol(dev, v * kTalkDuck) }
+        returning = false
+        ui.talkActive = true
+        log("talk: begin, volume \(vol.map { String(format: "%.2f", $0) } ?? "n/a")")
+        releaseTimer?.invalidate()
+        releaseTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            self?.talkTick()
+        }
+    }
+
+    private var returning = false, returnStart: TimeInterval = 0
+    private var volSet: Float?            // the volume we last set, to tell our changes from the user's
+
+    private func setVol(_ dev: AudioObjectID, _ v: Float) { setOutputVolume(dev, v); volSet = v }
+
+    /// 0.1 s tick while active: undo an unconfirmed onset; after kTalkRelease of
+    /// quiet, fade the volume back over kTalkReturn while still listening.
+    private func talkTick() {
+        guard let s = talkSaved else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !confirmed && now > confirmBy {
+            log("talk: onset not confirmed as speech, undoing"); endTalk(); return
+        }
+        if !returning {
+            if now - lastSpeech > kTalkRelease { returning = true; returnStart = now; log("talk: quiet, fading back") }
+            return
+        }
+        guard let v = s.vol, let cur = outputVolume(s.dev), let mine = volSet, abs(cur - mine) < 0.03 else {
+            endTalk(); return                 // user moved the volume: stop managing it
+        }
+        if lastSpeech > returnStart {         // someone spoke while fading back: stay in conversation
+            returning = false; setVol(s.dev, v * kTalkDuck); log("talk: speech during fade-back, staying")
+            return
+        }
+        let p = Float((now - returnStart) / kTalkReturn)
+        if p >= 1 { endTalk() } else { setVol(s.dev, v * (kTalkDuck + (1 - kTalkDuck) * p)) }
+    }
+
+    /// Put back only what the user didn't change while we were active.
+    private func endTalk() {
+        releaseTimer?.invalidate(); releaseTimer = nil
+        guard let s = talkSaved else { return }
+        talkSaved = nil; ui.talkActive = false; confirmed = false
+        if ui.anc == 1, Int(ambModel.level) == 20, linked, let c = ctl, !busy {
+            busy = true
+            switch s.anc {
+            case 0: c.setANC()
+            case 2: c.setOff()
+            case 1: c.setAmbient(level: UInt8(s.lvl), voice: s.voice)
+            default: break
+            }
+            busy = false
+        }
+        if let v = s.vol, let now = outputVolume(s.dev), let mine = volSet, abs(now - mine) < 0.03 { setOutputVolume(s.dev, v) }
+        volSet = nil; returning = false
+        log("talk: end")
     }
 }
 
 // ── Entry point ───────────────────────────────────────────────────
 
 if CommandLine.arguments.contains("--selftest") { exit(selftest()) }
+if let k = CommandLine.arguments.firstIndex(of: "--talktest"), k + 1 < CommandLine.arguments.count {
+    let req = try! SNClassifySoundRequest(classifierIdentifier: .version1)
+    print("speech label known:", req.knownClassifications.contains("speech"))
+    let a = try! SNAudioFileAnalyzer(url: URL(fileURLWithPath: CommandLine.arguments[k + 1]))
+    let o = SpeechMax(); try! a.add(req, withObserver: o); a.analyze()
+    print(String(format: "speech max confidence %.2f (threshold %.2f)", o.maxConf, kTalkThreshold))
+    // Voice gate over 100 ms chunks of the same file (mono, first channel).
+    if let f = try? AVAudioFile(forReading: URL(fileURLWithPath: CommandLine.arguments[k + 1])),
+       let pb = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)),
+       (try? f.read(into: pb)) != nil, let ch = pb.floatChannelData?[0] {
+        let g = VoiceGate(fs: Float(f.processingFormat.sampleRate)), step = Int(f.processingFormat.sampleRate / 10)
+        var pass = 0, loud = 0
+        for s in stride(from: 0, to: Int(pb.frameLength) - step, by: step) {
+            let (lv, v) = g.analyze(ch + s, step)
+            if lv > kTalkLoudMin { loud += 1; if v > kTalkVoicing { pass += 1 } }
+        }
+        print("voice gate: \(pass) of \(loud) audible 100 ms chunks pass")
+    }
+    exit(0)
+}
 // `--listen N` starts in preset N (testing only; normal launch is Standard).
 // `--snapshot out.png` renders the menu panel with sample state to a PNG
 // (native slider/switch render as placeholders there; they're fine live).
